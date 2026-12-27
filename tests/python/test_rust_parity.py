@@ -183,6 +183,23 @@ def test_rust_equals_reference(seed: int) -> None:
     _close(rust, ref, f"seed {seed}")
 
 
+def test_granite_mixed_batch_parity() -> None:
+    name = "granite-3.1-8b-instruct"
+    path = ROOT / "models" / name / "config.json"
+    case = {
+        "model": name,
+        "cfg": json.loads(path.read_text(encoding="utf-8")),
+        "machine": "a100x8-nvlink",
+        "plan": {"tp": 4, "weight_format": "bf16", "kv_format": "bf16"},
+        "state": {"contexts": [127, 128, 129, 4096], "prefill_tokens": 256},
+        "hal": False,
+    }
+    ref, rust = _reference(case), _rust(case)
+    assert not isinstance(ref, str) and not isinstance(rust, str), (ref, rust)
+    assert ref["feasible"]
+    _close(rust, ref, name)
+
+
 def _redundant_case(rng: np.random.Generator) -> dict[str, Any] | None:
     """An EP plan with redundant experts and skewed routing (balanced expert placement)."""
     model = str(rng.choice(["qwen3-30b-a3b", "deepseek-v3", "gpt-oss-20b"]))

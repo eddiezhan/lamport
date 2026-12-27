@@ -22,6 +22,72 @@ def test_rust_and_reference_agree(path: Path) -> None:
     assert rust.name == path.parent.name
 
 
+GRANITE = ROOT / "models/granite-3.1-8b-instruct/config.json"
+
+
+def test_granite_default_head_and_projection_biases(tmp_path: Path) -> None:
+    # GraniteConfig defaults to an untied head. IBM's pinned checkpoint explicitly ties it.
+    config = json.loads(GRANITE.read_text(encoding="utf-8"))
+    tied = model.from_hf_config(GRANITE).summary
+    path = tmp_path / "config.json"
+    del config["tie_word_embeddings"]
+    path.write_text(json.dumps(config), encoding="utf-8")
+    untied = model.from_hf_config(path).summary
+    assert untied == ref_model.summary(config)
+    assert untied["total_params"] == tied["total_params"] + 49155 * 4096
+    assert untied["active_matmul_params"] == tied["active_matmul_params"]
+
+    config.update(attention_bias=True, mlp_bias=True)
+    path.write_text(json.dumps(config), encoding="utf-8")
+    biased = model.from_hf_config(path).summary
+    assert biased == ref_model.summary(config)
+    # Q and O have 32 heads, K and V have eight. Gate and up each add 12800 biases.
+    extra = 2 * (32 + 8) * 128 + 2 * 12800 + 4096
+    assert biased["total_params"] == untied["total_params"] + 40 * extra
+
+
+def test_granite_published_latency() -> None:
+    """All seven single-stream A100 measurements for the unquantized baseline.
+
+    Red Hat AI, GuideLLM with vLLM 0.6.6.post1, latency in seconds.
+    https://huggingface.co/RedHatAI/granite-3.1-8b-instruct-quantized.w8a8/blob/7b86cd616520fde9c26038cabd75a75a7ea46d05/README.md#L521-L620
+    Assume one A100 80 GB SXM4 and BF16 weights and KV. See models/README.md.
+    """
+    from lamport import _core  # noqa: PLC0415
+
+    cm = _core.CostModel(str(GRANITE), str(ROOT / "machines/a100x8-nvlink.yaml"))
+    plan = json.dumps({"tp": 1, "weight_format": "bf16", "kv_format": "bf16"})
+    # One full matrix stream per post-first token at the machine's peak HBM bandwidth.
+    stream = 2 * model.from_hf_config(GRANITE).summary["active_matmul_params"] / 2039e9
+    published = [
+        (256, 1024, 13.6),
+        (768, 128, 1.8),
+        (1024, 1024, 13.7),
+        (1024, 128, 1.8),
+        (256, 128, 1.7),
+        (512, 256, 3.4),
+        (4096, 512, 7.3),
+    ]
+    print("prompt  output  observed_s  model_s  signed_gap")
+    for prompt, output, observed in published:
+        # Only the last position of the prefill produces logits. Sum the remaining
+        # decode steps at their actual context lengths, including KV page boundaries.
+        prefill = {"contexts": [], "prefill_tokens": prompt}
+        first = json.loads(cm.sampled_step(plan, json.dumps(prefill), 1))
+        assert first["feasible"]
+        decode = 0.0
+        for offset in range(1, output):
+            step = json.loads(cm.step(plan, json.dumps({"contexts": [prompt + offset]})))
+            assert step["feasible"]
+            decode += step["cycle"]
+        estimate = first["cycle"] + decode
+        floor = (output - 1) * stream
+        assert 0 < floor <= decode < estimate
+        assert floor <= observed
+        gap = estimate / observed - 1
+        print(f"{prompt:6} {output:7} {observed:11.1f} {estimate:8.3f} {gap:+10.1%}")
+
+
 QWEN2_MOE = ROOT / "models/qwen2-57b-a14b-instruct/config.json"
 
 

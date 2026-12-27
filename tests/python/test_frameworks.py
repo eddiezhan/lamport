@@ -130,6 +130,14 @@ def test_glm4_moe_and_lite_exports() -> None:
     assert one(flash, "kv_a_proj_with_mqa.weight")["placements"] == ["Replicate()", "Replicate()"]
 
 
+def test_granite_tied_uneven_vocabulary() -> None:
+    doc = export(ir(8, layers=40), "granite-3.1-8b-instruct", "torch-dtensor")
+    assert not any(p["name"] == "lm_head.weight" for p in doc["params"])
+    assert any("49155 vocabulary rows" in note for note in doc["notes"])
+    for proj in ("q_proj", "k_proj", "v_proj"):
+        assert one(doc, f"self_attn.{proj}.weight")["placements"] == ["Replicate()", "Shard(0)"]
+
+
 def test_smollm3_replicates_four_kv_heads_on_eight_ranks() -> None:
     doc = export(ir(8, layers=36), "smollm3-3b", "torch-dtensor")
     assert not any(p["name"] == "lm_head.weight" for p in doc["params"])

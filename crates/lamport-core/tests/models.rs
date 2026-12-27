@@ -32,6 +32,7 @@ fn dense_and_moe_totals_are_exact() {
         // Hermes-3 fine-tune: identical architecture to Llama-3.1-405B (Meta's repo is gated).
         ("llama-3.1-405b", 811_706_777_600),
         ("mistral-7b-v0.1", 14_483_464_192),
+        ("granite-3.1-8b-instruct", 16_341_696_512),
         ("smollm3-3b", 6_150_197_248),
     ] {
         let s = spec(name).summary();
@@ -159,6 +160,20 @@ fn rejects_unsupported_and_incomplete_configs() {
         .to_string();
     assert!(err.contains("intermediate_size"), "{err}");
     assert!(ModelSpec::from_hf_config_str("x", "not json").is_err());
+}
+
+#[test]
+fn granite_counts_the_tied_head_once_and_runs_it_on_every_token() {
+    let model = spec("granite-3.1-8b-instruct");
+    let s = model.summary();
+    assert!(model.tied_embeddings);
+    assert!(!s.params_by_class.contains_key(&TensorClass::LmHead));
+    assert_eq!(s.params_by_class[&TensorClass::Embedding], 49_155 * 4096);
+    // Two RMSNorms per block and a final RMSNorm. The four scalar multipliers
+    // in GraniteConfig are constants, not checkpoint tensors.
+    assert_eq!(s.params_by_class[&TensorClass::Norm], 81 * 4096);
+    assert_eq!(s.active_matmul_params, s.total_params - 81 * 4096);
+    assert_eq!(s.kv_elements_per_token, 40 * 2 * 8 * 128);
 }
 
 /// Sliding windows follow HF's own rules (`layer_types`; Mistral's `sliding_window`; Qwen's

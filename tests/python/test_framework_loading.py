@@ -34,6 +34,8 @@ def _need(name: str) -> ModuleType:
 
 LAYERS = 4
 CASES = [  # model, plan IR, transformers model kwargs
+    # The tied 49,155-row embedding cannot be evenly partitioned across eight JAX ranks.
+    ("granite-3.1-8b-instruct", ir(1, dp=8, layers=40)),
     ("smollm3-3b", ir(8, layers=36)),
     ("llama-3.1-8b", ir(8, layers=32)),
     ("llama-3.1-8b", ir(4, pp=2, layers=32)),

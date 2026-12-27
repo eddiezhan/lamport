@@ -9,6 +9,7 @@ without network access. Each directory name is the model name used by Lamport.
 | `llama-3.2-1b` | `unsloth/Llama-3.2-1B-Instruct` (mirror of `meta-llama/Llama-3.2-1B-Instruct`, gated; tied embeddings; a speculative-decoding draft for Llama 3.1/3.3) | `5a8abab4a5d6f164389b1079fb721cfab8d7126c` | — (one `model.safetensors`, no index; 1,235,814,400 elements in its header) |
 | `llama-3.2-3b` | `unsloth/Llama-3.2-3B-Instruct` (mirror of `meta-llama/Llama-3.2-3B-Instruct`, gated; tied embeddings; as 1B) | `006f5dcd1393c3add266de40994ba96225e9689d` | 6,425,499,648 |
 | `llama-3.1-70b` | `unsloth/Meta-Llama-3.1-70B-Instruct` (mirror of `meta-llama/Llama-3.1-70B-Instruct`) | `1fdd0a465a29664d155aee8a9f77c55a65cc8d5f` | 141,107,412,992 |
+| `granite-3.1-8b-instruct` | `ibm-granite/granite-3.1-8b-instruct` | `4009206d5fc95d2e65a7b7633e159d6e97e25d35` | 16,341,696,512 |
 | `smollm3-3b` | `HuggingFaceTB/SmolLM3-3B` (tied embeddings, 36 full-attention layers including nine NoPE layers) | `fcdab600285a1a9288ed2b08a38e2499bb9cca79` | 6,150,197,248 |
 | `qwen2-57b-a14b-instruct` | `Qwen/Qwen2-57B-A14B-Instruct` (`qwen2_moe`; 64 routed experts, top 8, one separately gated shared expert, QKV biases) | `50896d66b39f1425d63720541a66c7df13e053c0` | 114,817,317,888 |
 | `qwen3-0.6b-base` | `Qwen/Qwen3-0.6B-Base` (tied embeddings) | `da87bfb608c14b7cf20ba1ce41287e8de496c0cd` | 1,192,099,840 |
@@ -81,7 +82,53 @@ CSA's indexer keys one `index_head_dim`-wide entry per `ratio` tokens on ratio-4
 DeepSeek-V4 also has a published-latency check (`tests/python/test_model.py::test_deepseek_v4_published_latency_trust_check`). It is not an accuracy claim: the test asserts feasibility for every candidate and checks the selected point only, and seven of the 10 published points it lists are outside 20%. The check passes on 1 of 10 (the selected InferenceX SGLang B200 DeepSeek-V4-Pro point at conc 1, public calibration error -19.37%; uncalibrated -80.32%); conc 16 (-16.82%) and conc 32 (-13.83%) stay inside the 20% bound without passing the check. At high concurrency the public calibration is off by -61.21% (Flash, 4 GPUs, conc 1024), -30.90% (Flash, 4 GPUs, conc 4096), +25.54% and +78.63% (Pro, 8 GPUs, conc 1024 and 4096); the uncalibrated datasheet model is 43.60% to 81.68% below the published TPOT except Pro 8 GPUs conc 4096 at +25.04%. Reproduce them by stepping `lamport._core.CostModel` from `DSV4_PUBLISHED_LATENCY` in `tests/python/test_model.py` as that test does (`ctx = 8192 + 1024/2`, `prefill_tokens = 0`, uncalibrated and public calibrations); the per-point errors are listed in the PR body.
 
 The config files are model metadata only (no weights). The models themselves are under their own
-licences (Llama 3.1 and Llama 4 Community Licenses, the Gemma Terms of Use, Apache-2.0 for Qwen2, Qwen3, Mistral and gpt-oss, the DeepSeek model licence, a modified MIT licence for Kimi-K2, the NVIDIA Open Model License for Nemotron Nano v2, MIT for GLM-4.5/4.7).
+licences (Llama 3.1 and Llama 4 Community Licenses, the Gemma Terms of Use, Apache-2.0 for Granite, Qwen2, Qwen3, Mistral and gpt-oss, the DeepSeek model licence, a modified MIT licence for Kimi-K2, the NVIDIA Open Model License for Nemotron Nano v2, MIT for GLM-4.5/4.7).
+
+## Granite 3.1 8B Instruct
+
+The dense [Granite decoder](https://huggingface.co/ibm-granite/granite-3.1-8b-instruct/blob/4009206d5fc95d2e65a7b7633e159d6e97e25d35/config.json)
+uses 40 full-attention layers with 32 query heads and eight KV heads of width 128.
+Each layer stores 2 × 8 × 128 KV elements per token, for 81,920 across the model.
+The [attention and MLP projections](https://github.com/huggingface/transformers/blob/v4.47.0/src/transformers/models/granite/modeling_granite.py#L172-L239)
+fit the dense GQA adapter. The embedding, attention, residual and logit multipliers
+are scalar settings. Lamport omits their elementwise runtime cost.
+
+IBM's [checkpoint index](https://huggingface.co/ibm-granite/granite-3.1-8b-instruct/blob/4009206d5fc95d2e65a7b7633e159d6e97e25d35/model.safetensors.index.json)
+contains 362 tensors totaling 16,341,696,512 bytes, or 8,170,848,256 BF16 parameters.
+This checkpoint explicitly ties the output head to the 49,155-row embedding table.
+The head still contributes a matrix multiply at each decode step. Configs without
+`tie_word_embeddings` use [GraniteConfig's untied default](https://github.com/huggingface/transformers/blob/v4.47.0/src/transformers/models/granite/configuration_granite.py#L132).
+
+**Latency check.** [Red Hat AI](https://huggingface.co/RedHatAI/granite-3.1-8b-instruct-quantized.w8a8/blob/7b86cd616520fde9c26038cabd75a75a7ea46d05/README.md#L521-L620)
+reports seven single-stream latencies for the original model alongside its quantized
+variants. We use the original A100 row in full. GuideLLM ran against vLLM 0.6.6.post1.
+The table gives the GPU family only. We assume one 80 GB SXM4 from
+[a100x8-nvlink](../machines/a100x8-nvlink.yaml), TP=1, BF16 weights and KV.
+The uncalibrated estimate adds prefill with one sampled position to every
+subsequent decode step at its own context length.
+
+| Input tokens | Output tokens | Published (s) | Lamport (s) | Relative error |
+|---:|---:|---:|---:|---:|
+| 256 | 1024 | 13.6 | 9.026 | -33.6% |
+| 768 | 128 | 1.8 | 1.173 | -34.8% |
+| 1024 | 1024 | 13.7 | 9.143 | -33.3% |
+| 1024 | 128 | 1.8 | 1.194 | -33.7% |
+| 256 | 128 | 1.7 | 1.132 | -33.4% |
+| 512 | 256 | 3.4 | 2.279 | -33.0% |
+| 4096 | 512 | 7.3 | 4.956 | -32.1% |
+
+Lamport underestimates all seven times. At both 256 and 1,024 input tokens,
+lengthening the response from 128 to 1,024 tokens adds 11.9 s in the published
+table. Lamport adds 7.89 s and 7.95 s respectively. A fixed prefill or request
+overhead alone cannot explain that difference.
+
+Streaming 8,170,516,480 active matrix
+parameters once per step at peak bandwidth alone takes 8.01 ms on the assumed
+SXM4, or 10.51 ms on a 40 GB A100 ([NVIDIA specifications, p. 1](https://www.nvidia.com/content/dam/en-zz/Solutions/Data-Center/a100/pdf/nvidia-a100-datasheet-us-nvidia-1758950-r4-web.pdf)).
+The table cannot separate the effect of the GPU variant from serving overhead.
+No coefficients were fitted to these timings.
+
+Reproduce offline with `python -m pytest -q -s tests/python/test_model.py -k granite_published`.
 
 ## Qwen2 MoE
 
