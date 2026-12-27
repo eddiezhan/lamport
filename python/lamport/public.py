@@ -403,6 +403,33 @@ def apply(m: dict[str, Any], sp: Space, x: np.ndarray) -> tuple[dict[str, Any], 
 # --- Predicting a published metric ---------------------------------------------------------------
 
 
+@functools.lru_cache(maxsize=512)
+def _replacement_mix(c: int, osl: int, isl: int) -> tuple[tuple[int, float], ...]:
+    """Zero mass and mean of a tagged decoder's independently phased neighbours."""
+    n = c - 1
+    if n == 0 or osl == 1:
+        return ((n, 1.0),)
+    rate = n / osl
+    capacity = n if isl <= 1 else min(n, (PREFILL_CHUNK - c) // (isl - 1))
+    if capacity < rate:
+        # This whole-prompt approximation cannot serve the arrival rate within
+        # the budget. Keep the original staggered model in this regime.
+        lo, remainder = divmod(n, osl)
+        if not remainder:
+            return ((lo, 1.0),)
+        return ((lo, 1 - remainder / osl), (lo + 1, remainder / osl))
+
+    # A replacement displaces one decode. The probability of a busy step
+    # must also allow enough slots to serve all arrivals in the long run.
+    busy = max(-math.expm1(n * math.log1p(-1 / osl)), rate / capacity)
+    # Interpolate only between adjacent whole counts on busy steps. This
+    # preserves work and the idle probability using at most three cycles.
+    lo = min(capacity, max(1, math.floor(rate / busy)))
+    high_mass = 0.0 if lo == capacity else min(busy, max(0.0, rate - lo * busy))
+    weights = ((0, 1 - busy), (lo, busy - high_mass), (lo + 1, high_mass))
+    return tuple((k, w) for k, w in weights if w > 0)
+
+
 @dataclass
 class Predictor:
     """Predicts points on one base machine, caching the cost model per parameter vector."""
@@ -474,6 +501,14 @@ class Predictor:
             # while the other C - 1 requests decode, just as in the TTFT path.
             # Keep whole prompts: even one can touch almost every MoE expert.
             mixed = (p.statistic == "mean" or p.metric == "throughput") and not p.single_batch
+            if mixed and p.engine == "vllm" and "drawn in [0.8x, 1x]" in p.notes:
+                # Random-length closed-loop streams can have several slots
+                # finish on one step. Unspecified arrivals stay staggered.
+                t = math.fsum(
+                    w * step(ctx[: c - k], k * p.isl, prompts=k)
+                    for k, w in _replacement_mix(c, p.osl, p.isl)
+                )
+                return c / t if p.metric == "throughput" else t
             n, remainder = divmod(c - 1, p.osl) if mixed else (0, 0)
             t = step(ctx[: c - n], n * p.isl, prompts=n)
             if remainder:

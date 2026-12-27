@@ -18,7 +18,7 @@ Everything in sections 1–4 runs on a laptop CPU with no GPU or network access.
 - **Machine:** `machines/h100x8-nvlink.yaml` with `--devices 2` — a 2-GPU NVLink 4 slice (80 GB HBM3, 3.35 TB/s nominal HBM bandwidth, 450 GB/s per-direction NVLink per GPU).
   - Using `machines/h100x8-nvlink.yaml --devices 2` rather than a custom file lets `--calibration public` match the machine's `name` (`h100x8-nvlink`) to its shipped calibration. If your host is PCIe-only rather than NVLink SXM, generate a machine file with `lamport detect -o machines/this-host.yaml` and calibrate on your hardware instead — the NVLink public calibration does not describe a PCIe host.
 - **Workload:** `workloads/azure-conv-2023.yaml` — lognormal fit to the Azure 2023 conversation trace (concurrency 64; prompt length median 1,020, p99 4,142; output length median 129, p99 601; steady-state mean context 1,357 tokens).
-- **Calibration:** `--calibration public` — resolves `calibrations/public/h100x8-nvlink.vllm.calib.yaml` (SHA-256 `2ffb944a7bf4`), fitted to 85 published vLLM points from 5 InferenceMAX runs, and prints its measured accuracy from `calibrations/public/index.json`.
+- **Calibration:** `--calibration public` — resolves `calibrations/public/h100x8-nvlink.vllm.calib.yaml` (SHA-256 `ebe1938d3bf4` for the current fit), fitted to 85 published vLLM points from 5 InferenceMAX runs, and prints its measured accuracy from `calibrations/public/index.json`.
 
 With a prebuilt release wheel installed, drop the `uv run` prefix from the commands below.
 
@@ -34,7 +34,7 @@ uv run lamport plan \
   -o qwen3-2xh100.json
 ```
 
-The [current regression test](../tests/python/test_public_calibration.py) checks the same command after accounting for [replacement prompts](design/public-calibration.md#predicting-a-published-number). With [selected vocabulary projections and TP collectives](../experiments/public_calibration/README.md#which-positions-reach-the-vocabulary-projection) in the 17 December fit it gives **16.343 ms/token** (3,916 tok/s). The split and the 1.038× tie hold. The figures below use the older v0.3.1 fit.
+The [current regression test](../tests/python/test_public_calibration.py) checks the same command with the [random-length replacement model](design/public-calibration.md#predicting-a-published-number). The 17 December fit with [sampled vocabulary projections and TP collectives](../experiments/public_calibration/README.md#which-positions-reach-the-vocabulary-projection) predicts **16.340 ms/token** (3,917 tok/s). The split and the 1.038× tie hold. Its H100 accuracy line reports 4% held-out-run error, 5% held-out-model error and 11% on NVIDIA NIM. The worked example below retains the older v0.3.1 figures for reproducibility.
 
 Output (v0.3.1):
 
@@ -97,7 +97,7 @@ Without calibration, Lamport is 31% too fast on TPOT (11.5 ms vs 16.7 ms) becaus
 
 ## 3. Accuracy and limits
 
-The first two lines of `lamport plan` report the measured accuracy of `h100x8-nvlink.vllm.calib.yaml` from [the public calibration report](design/public-calibration.md#held-out-accuracy) and `calibrations/public/index.json`:
+For the v0.3.1 example, the first two lines of `lamport plan` reported the measured accuracy of `h100x8-nvlink.vllm.calib.yaml` from [the public calibration report](design/public-calibration.md#held-out-accuracy) and `calibrations/public/index.json`:
 
 | Check (vLLM on 8× H100 SXM) | Median \|error\| | What it tells you for this plan |
 |---|---|---|

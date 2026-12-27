@@ -5,8 +5,8 @@
 ```sh
 lamport plan --model models/llama-3.1-70b --machine machines/h100x8-nvlink.yaml \
   --concurrency 32 --context 2048 --weights fp8 --calibration public
-# public calibration for h100x8-nvlink (vllm): median error 5% on held-out benchmark runs,
-#   10% on a held-out model, 9% against NVIDIA NIM (never fitted); fitted to published results,
+# public calibration for h100x8-nvlink (vllm): median error 4% on held-out benchmark runs,
+#   5% on a held-out model, 11% against NVIDIA NIM (never fitted); fitted to published results,
 #   not your deployment
 
 # refit, or fit another machine or engine
@@ -62,8 +62,11 @@ Points the uncalibrated model can't fit in memory are left out of every fit and 
 Each point is predicted through the same Rust cost model `lamport plan` uses, with the published split (TP, formats), weights and KV in HBM:
 
 - **Mean TPOT (or ITL) at concurrency C, continuous batching.** A decode step of C requests at the mean decode context `isl + osl/2`, mixed with other requests' prompts. Prompts arrive at `r = (C − 1)/osl` per step.
-  - A new prompt takes the slot of a request that finished. For `r ≤ 1`, a share `r` of steps therefore has one prefill alongside **C − 1** decodes. The rest have C decodes.
-  - More generally, assume evenly staggered completions. With `n = floor(r)`, a share `r − n` of steps has n + 1 replacements and the rest have n. A step with k replacements has C − k decoding contexts and `k × isl` prompt tokens. As in the [simulator](../../python/lamport/simulate.py), the step combines those tokens into one prefill. This approximates attention work when multiple prompts arrive together.
+  - A new prompt takes the slot of a request that finished. With `k` replacements, one step has `C − k` decoding contexts and `k × isl` prompt tokens. The step combines the prompts into one prefill, which approximates attention work when multiple prompts arrive together.
+  - By default, completions are evenly staggered. With `n = floor(r)`, a share `r − n` of steps has `n + 1` replacements and the rest have `n`. For `r ≤ 1` this gives at most one prompt in any step.
+  - For continuous vLLM runs whose notes record lengths `drawn in [0.8x, 1x]`, allow completions to coincide. The [corpus loader](../../experiments/public_calibration/fetch_inferencemax.py) records this interval and the [closed-loop replay](../../experiments/public_calibration/serving.py) draws the lengths. Assume that a tagged decoder sees independent stationary phases in the other `C − 1` slots. Each slot starts a new request once per `osl` steps on average. This gives a probability `q = 1 − (1 − 1/osl)^(C−1)` of at least one arrival. The independence assumption can break down at startup or under sustained queueing.
+  - Each whole prompt needs `isl − 1` tokens beyond the one decode token it displaces. If at most `m` replacements fit within the 8,192-token step budget, at least `r/m` of the steps must carry prompts. Use the larger of `q` and `r/m` for this share, `b`. Retain the staggered approximation if the arrival rate exceeds whole-prompt capacity. The budget approximation omits carry-over chunks.
+  - Weight the pure decode cycle by `1 − b`. On the other steps interpolate between the two whole counts bracketing `r/b`. This preserves the expected number of prompts with at most three cycle evaluations. For instance, with three slots, mean output length two and room for both arrivals, the [four equally likely phase pairs](../../tests/python/test_public_request_phases.py) give zero, one or two replacements with probabilities ¼, ½ and ¼. Always charging one prompt has the same mean count but can give a different mean time. The approximation drops higher moments when three or more completions can coincide.
   - Counting a replacement twice can reject a feasible batch. The [synthetic capacity test](../../tests/python/test_public_calibration.py) uses 11 concurrent requests on B200. Eleven decodes fit and a prefill with ten decodes fits. A prefill with eleven decodes would exceed the memory limit.
 
   A median is the pure decode step. An earlier version spread prompt tokens evenly over all steps. That made every step of a mixture-of-experts model read almost every expert, and it over-predicted gpt-oss by 50–90% at 8k-token prompts. Whole prompts fixed it, and halved the error on held-out models on H100 and H200.
@@ -114,16 +117,16 @@ This rule has no fitted coefficient. Ordinary plans only apply it if the caller 
 
 ## Held-out accuracy
 
-`python experiments/public_calibration/evaluate.py` writes the calibrations and `results/public_calibration/summary.json`. The table reports vLLM median absolute error of mean TPOT. The in-sample column uses `in_sample_as_shipped`, including any fitted prefill efficiency. On MI300X this is 13.87% (14% rounded). The first stage alone gives 13.20% (`in_sample`).
+`python experiments/public_calibration/evaluate.py` writes the calibrations and `results/public_calibration/summary.json`. The table reports vLLM median absolute error of mean TPOT. The in-sample column uses `in_sample_as_shipped`, including any fitted prefill efficiency. The vLLM values below use the 17 December 2026 snapshot and the random-length step mixture above.
 
 | Machine | Points | Uncalibrated (bias) | In sample | Held-out run | Held-out model (p90) | Held-out model within 20% |
 |---|---|---|---|---|---|---|
-| 8× H100 SXM | 85 | 42% (−42%) | 4% | 5% | **9%** (19%) | 93% |
-| 8× H200 | 108 | 47% (−47%) | 6% | 7% | **8%** (23%) | 88% |
-| 8× B200 | 174 | 45% (−45%) | 11% | 11% | 33% (77%) | 7% |
-| 8× MI300X | 112 | 55% (−55%) | 14% | 14% | 17% (35%) | 54% |
-| 8× MI325X | 104 | 59% (−59%) | 18% | 28% | 27% (55%) | 40% |
-| 8× MI355X | 151 | 54% (−54%) | 11% | 12% | 37% (89%) | 7% |
+| 8× H100 SXM | 85 | 40% (−40%) | 4% | 4% | **5%** (9%) | 98% |
+| 8× H200 | 108 | 45% (−45%) | 5% | 6% | **7%** (17%) | 95% |
+| 8× B200 | 174 | 47% (−47%) | 6% | 7% | 9% (21%) | 87% |
+| 8× MI300X | 112 | 54% (−54%) | 13% | 14% | 16% (33%) | 57% |
+| 8× MI325X | 104 | 58% (−58%) | 16% | 26% | 25% (55%) | 40% |
+| 8× MI355X | 151 | 54% (−54%) | 9% | 10% | 8% (23%) | 85% |
 
 - **Held-out run:** each of the 5 benchmark runs per machine is predicted by a fit to the other runs.
 - **Held-out model:** Llama is predicted by a fit to gpt-oss only, and gpt-oss by a fit to Llama only. This is the test that matters for planning a model nobody has measured.
@@ -132,24 +135,24 @@ This rule has no fitted coefficient. Ordinary plans only apply it if the caller 
 
 | Machine | Source | Points | Calibrated | Uncalibrated |
 |---|---|---|---|---|
-| H100 | NVIDIA NIM page (engine not stated; includes Llama-3.1-8B, absent from the fit) | 236 | **10%** (bias −6%) | 36% (−36%) |
-| H200 | NVIDIA NIM page | 81 | **17%** (bias +5%) | 36% (−36%) |
-| MI300X | AMD ROCm blog (vLLM 0.6.7, static batches, Llama-3.1-70B and 405B) | 32 | **5%** (bias −4%) | 55% (−55%) |
+| H100 | NVIDIA NIM page (engine not stated; includes Llama-3.1-8B, absent from the fit) | 236 | **11%** (bias −9%) | 36% (−36%) |
+| H200 | NVIDIA NIM page | 81 | **15%** (bias +1%) | 36% (−36%) |
+| MI300X | AMD ROCm blog (vLLM 0.6.7, static batches, Llama-3.1-70B and 405B) | 32 | **6%** (bias −5%) | 55% (−55%) |
 
 **Fitted values (vLLM):**
 
-| Machine | Bandwidth reached | Hop latency | Host time per step |
+| Machine | Bandwidth reached | Hop latency | Fitted overhead |
 |---|---|---|---|
-| H100 | 82% [70, 95] | 25 µs [18, 35] | 1.2 ms [0.8, 1.9] |
-| H200 | 71% [60, 83] | 12 µs [7, 20] | 2.3 ms [1.9, 3.0] |
-| B200 | 68% [55, 84] | 25 µs [20, 30] | 0.4 ms [0.1, 2.3] |
-| MI300X | 49% [37, 65] | 8 µs [2, 40] | 3.7 ms [2.8, 4.9] |
-| MI325X | 61% [45, 84] | 1.6 µs [0, 81] | 6.6 ms [3.4, 13] |
-| MI355X | 53% [43, 66] | 29 µs [22, 38] | 1.0 ms [0.2, 4.6] |
+| H100 | 83% [74, 93] | 25 µs [19.7, 31.7] | 1.04 ms [0.644, 1.67] per step |
+| H200 | 72% [64, 81] | 12 µs [7.67, 18.8] | 2.23 ms [1.81, 2.76] per step |
+| B200 | 74% [52, 100] | 8.53 µs [1.92, 37.8] | 41.5 µs [17, 101] per layer |
+| MI300X | 50% [39, 65] | 8.86 µs [2.09, 37.5] | 3.6 ms [2.64, 4.9] per step |
+| MI325X | 63% [46, 88] | 1.64 µs [0.0223, 121] | 6.55 ms [3.28, 13.1] per step |
+| MI355X | 63% [51, 77] | 8.13 µs [2.63, 25.2] | 61.8 µs [36.1, 106] per layer |
 
 **How to read them.** They are *effective* values for the model as it stands, not hardware measurements. Two corroborate earlier estimates:
 
-- H100's 82% of datasheet bandwidth matches the 80–90% that decode kernels are known to reach.
+- H100's 83% of datasheet bandwidth matches the 80–90% that decode kernels are known to reach.
 - H100's 25 µs hop latency matches the ~20 µs per small all-reduce the accuracy statement inferred from the 70B gap.
 
 Elsewhere, a wide interval means the corpus barely constrains that value, as with hop latency on MI300X and MI325X.
